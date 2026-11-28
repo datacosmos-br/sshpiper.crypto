@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 )
 
 type Upstream struct {
@@ -121,6 +122,33 @@ type PiperConn struct {
 
 	maxAuthTries int
 	authFailures int
+}
+
+// WriteUpstreamPacket writes a single SSH packet to the upstream server
+// out-of-band of the piping stream.
+//
+// Concurrency: writes to the upstream transport are NOT internally
+// synchronized. To avoid corrupting the upstream stream, this method
+// MUST be called from a context that does not race with the goroutine
+// that pipes downstream-bound packets to upstream — in practice, that
+// means calling it only from inside the downhook of WaitWithHook
+// (downhook reads from downstream and writes to upstream, so the same
+// goroutine naturally serializes both writes).
+//
+// A typical use is to inject channel-scoped messages such as "env"
+// channel-requests after observing a channel-open-confirmation. Callers
+// are responsible for constructing a valid SSH packet (e.g. via
+// ssh.Marshal on a typed message).
+func (p *PiperConn) WriteUpstreamPacket(pkt []byte) error {
+	return p.upstream.transport.writePacket(pkt)
+}
+
+// WriteDownstreamPacket writes a single SSH packet to the downstream
+// client out-of-band of the piping stream. The same concurrency
+// constraint as WriteUpstreamPacket applies, mirrored to the other
+// direction: call only from inside the uphook of WaitWithHook.
+func (p *PiperConn) WriteDownstreamPacket(pkt []byte) error {
+	return p.downstream.transport.writePacket(pkt)
 }
 
 // Wait blocks until the piped connection has shut down, and returns the
@@ -237,6 +265,20 @@ func (p *PiperConn) Close() {
 	p.downstream.transport.Close()
 }
 
+// closeUnpiped closes a transport that is never piped. Nobody reads from it,
+// so its readLoop may be blocked on a full incoming buffer, and Close waits
+// for readLoop to exit; drain it concurrently so Close cannot hang.
+func closeUnpiped(t packetConn) {
+	go func() {
+		for {
+			if _, err := t.readPacket(); err != nil {
+				return
+			}
+		}
+	}()
+	t.Close()
+}
+
 // UpstreamConnMeta returns the ConnMetadata of the piper and upstream
 func (p *PiperConn) UpstreamConnMeta() ConnMetadata {
 	return p.upstream
@@ -304,6 +346,9 @@ func (p *PiperConn) authUpstream(downstream ConnMetadata, method string, upstrea
 	}
 
 	if err := u.clientAuthenticateReturnAllowed(config); err != nil {
+		// This upstream is not used any further.
+		closeUnpiped(u.transport)
+
 		if p.config.UpstreamAuthFailureCallback != nil {
 			p.config.UpstreamAuthFailureCallback(downstream, method, err, p.challengeCtx)
 		}
@@ -314,6 +359,12 @@ func (p *PiperConn) authUpstream(downstream ConnMetadata, method string, upstrea
 	}
 
 	u.user = config.User
+	// A connection can log in upstream more than once before the downstream
+	// authentication finishes (for example one upstream per offered public
+	// key); only the last one is piped, so close the one it replaces.
+	if p.upstream != nil {
+		closeUnpiped(p.upstream.transport)
+	}
 	p.upstream = u
 
 	return nil
@@ -459,6 +510,11 @@ func NewSSHPiperConn(conn net.Conn, config *PiperConfig) (*PiperConn, error) {
 	}
 
 	if err := p.mapToUpstreamViaDownstreamAuth(); err != nil {
+		// The upstream may already be logged in (the downstream failed or went
+		// away afterwards); nobody else can close it.
+		if p.upstream != nil {
+			closeUnpiped(p.upstream.transport)
+		}
 		return nil, err
 	}
 
@@ -527,18 +583,13 @@ func newDownstream(c net.Conn, config *ServerConfig) (*downstream, error) {
 	fullConf.SetDefaults()
 
 	if len(fullConf.PublicKeyAuthAlgorithms) == 0 {
-		fullConf.PublicKeyAuthAlgorithms = supportedPubKeyAuthAlgos
+		fullConf.PublicKeyAuthAlgorithms = defaultPubKeyAuthAlgos
 	} else {
 		for _, algo := range fullConf.PublicKeyAuthAlgorithms {
-			if !contains(supportedPubKeyAuthAlgos, algo) {
+			if !slices.Contains(SupportedAlgorithms().PublicKeyAuths, algo) && !slices.Contains(InsecureAlgorithms().PublicKeyAuths, algo) {
+				c.Close()
 				return nil, fmt.Errorf("ssh: unsupported public key authentication algorithm %s", algo)
 			}
-		}
-	}
-	// Check if the config contains any unsupported key exchanges
-	for _, kex := range fullConf.KeyExchanges {
-		if _, ok := serverForbiddenKexAlgos[kex]; ok {
-			return nil, fmt.Errorf("ssh: unsupported key exchange %s for server", kex)
 		}
 	}
 
@@ -711,7 +762,7 @@ func (c *connection) clientAuthenticateReturnAllowed(config *ClientConfig) error
 			// success
 			return nil
 		} else if ok == authFailure {
-			if m := auth.method(); !contains(tried, m) {
+			if m := auth.method(); !slices.Contains(tried, m) {
 				tried = append(tried, m)
 			}
 		}
@@ -725,7 +776,7 @@ func (c *connection) clientAuthenticateReturnAllowed(config *ClientConfig) error
 	findNext:
 		for _, a := range config.Auth {
 			candidateMethod := a.method()
-			if contains(tried, candidateMethod) {
+			if slices.Contains(tried, candidateMethod) {
 				continue
 			}
 			for _, meth := range methods {
