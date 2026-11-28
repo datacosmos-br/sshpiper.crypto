@@ -17,11 +17,11 @@ type OpenChannelError struct {
 }
 
 func (e *OpenChannelError) Error() string {
-	return fmt.Sprintf("ssh: rejected: %s (%s)", e.Reason, e.Message)
+	return fmt.Sprintf("ssh: rejected: %s (%q)", e.Reason, e.Message)
 }
 
-// PluginConnMetadata holds metadata for the connection.
-type PluginConnMetadata interface {
+// ConnMetadata holds metadata for the connection.
+type ConnMetadata interface {
 	// User returns the user ID for this connection.
 	User() string
 
@@ -48,7 +48,7 @@ type PluginConnMetadata interface {
 // as ClientConn, which implements the traditional shell access for
 // clients.
 type Conn interface {
-	PluginConnMetadata
+	ConnMetadata
 
 	// SendRequest sends a global request, and returns the
 	// reply. If wantReply is true, it returns the response status
@@ -74,6 +74,17 @@ type Conn interface {
 	//   Disconnect
 }
 
+// AlgorithmsConnMetadata is a ConnMetadata that can return the algorithms
+// negotiated between client and server in the last completed key exchange.
+// The ConnMetadata passed to the ServerConfig callbacks implements it, as do
+// the Conn returned by NewClientConn and the Conn embedded in Client and
+// ServerConn. For a Conn returned by NewControlClientConn, Algorithms returns
+// the zero value.
+type AlgorithmsConnMetadata interface {
+	ConnMetadata
+	Algorithms() NegotiatedAlgorithms
+}
+
 // DiscardRequests consumes and rejects all requests from the
 // passed-in channel.
 func DiscardRequests(in <-chan *Request) {
@@ -84,9 +95,17 @@ func DiscardRequests(in <-chan *Request) {
 	}
 }
 
+// A connTransport represents the transport for a connection.
+type connTransport interface {
+	packetConn
+	getAlgorithms() NegotiatedAlgorithms
+	getSessionID() []byte
+	waitSession() error
+}
+
 // A connection represents an incoming connection.
 type connection struct {
-	transport *handshakeTransport
+	transport connTransport
 	sshConn
 
 	// The connection protocol.
@@ -140,4 +159,8 @@ func (c *sshConn) ClientVersion() []byte {
 
 func (c *sshConn) ServerVersion() []byte {
 	return dup(c.serverVersion)
+}
+
+func (c *connection) Algorithms() NegotiatedAlgorithms {
+	return c.transport.getAlgorithms()
 }
